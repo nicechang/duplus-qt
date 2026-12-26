@@ -21,15 +21,16 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Crawl today's QT
+      - name: Crawl QT for today and the next 7 days
         env:
           TZ: Asia/Seoul
         run: |
-          TODAY=$(date +%F)
           mkdir -p qt
-          python3 crawl_duplus_qt.py --date "$TODAY" --output-dir "qt"
+          python3 crawl_duplus_qt.py --days-ahead 7 --output-dir "qt"
 
       - name: Commit and push if changed
+        # 일부 날짜가 실패해도 받은 파일은 저장합니다.
+        if: ${{ !cancelled() }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

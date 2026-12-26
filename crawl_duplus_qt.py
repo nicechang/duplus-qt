@@ -84,6 +84,14 @@ def clean_html_to_markdown(raw_text: str) -> str:
     return text.strip()
 
 
+def parse_dot_date(value: object) -> datetime.date | None:
+    """"2026.11.17 (화)" 형태의 문자열에서 날짜를 읽습니다."""
+    m = re.search(r"(\d{4})\.(\d{2})\.(\d{2})", str(value or ""))
+    if not m:
+        return None
+    return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).date()
+
+
 class DuplusClient:
     """두플러스 로그인 및 생명의 삶 API 클라이언트."""
 
@@ -100,6 +108,7 @@ class DuplusClient:
         self.user_no: str = DEFAULT_MEMBER_NO
         self.token: str | None = None
         self.logged_in: bool = False
+        self._range_items: list[dict] | None = None
 
     def _request_json(
         self,
@@ -236,43 +245,29 @@ class DuplusClient:
     ) -> int:
         """
         특정 날짜(YYYY-MM-DD)에 해당하는 QT id를 찾습니다.
-        1) /api/qt/todayRange 목록에 해당 날짜가 있으면 그 id를 반환합니다.
-        2) 범위를 벗어난 날짜는 오늘의 QT 날짜와 id를 기준으로 일수 차이(delta)를 계산해
-           추적합니다 (생명의 삶 QT id는 하루에 1씩 증가하며, 만일 오차가 있으면 보정합니다).
+        1) /api/qt/todayRange(오늘 앞뒤 7일) 목록에 해당 날짜가 있으면 그 id를 반환합니다.
+        2) 범위를 벗어난 날짜는 목록에서 가장 가까운 날짜를 기준으로 일수 차이를 계산합니다.
+           QT id는 연도가 바뀌면 이어지지 않으므로 상세 데이터의 날짜가 맞는지 확인하고,
+           맞지 않으면 다른 날짜의 본문을 저장하지 않도록 오류를 냅니다.
         """
-        target_str_dot = target_date.strftime("%Y.%m.%d")
+        if self._range_items is None:
+            self._range_items = self.fetch_today_range(brand_no=brand_no)
 
-        # 1. todayRange에서 검색
-        range_items = self.fetch_today_range(brand_no=brand_no)
-        for item in range_items:
-            home_date = str(item.get("homeDate", ""))
-            if home_date.startswith(target_str_dot) and item.get("id"):
-                return int(item["id"])
+        anchors: list[tuple[datetime.date, int]] = []
+        for item in self._range_items:
+            found = parse_dot_date(item.get("homeDate"))
+            if found and item.get("id"):
+                anchors.append((found, int(item["id"])))
+        if not anchors:
+            raise RuntimeError("QT 날짜 목록(todayRange)을 가져오지 못했습니다.")
 
-        # 2. 오늘의 QT 기준 일수 차이로 계산
-        today_meta = self.fetch_today_meta(brand_no=brand_no)
-        today_id = int(today_meta["id"])
-        home_date_raw = str(today_meta.get("homeDate", ""))
-        m = re.search(r"(\d{4})\.(\d{2})\.(\d{2})", home_date_raw)
-        if not m:
-            raise RuntimeError(f"오늘의 QT 날짜 형식을 파싱할 수 없습니다: {home_date_raw}")
-        base_date = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).date()
-        delta_days = (target_date - base_date).days
-        candidate_id = today_id + delta_days
+        base_date, base_id = min(anchors, key=lambda a: abs((target_date - a[0]).days))
+        candidate_id = base_id + (target_date - base_date).days
+        if base_date == target_date:
+            return candidate_id
 
-        # 보정 확인 (최대 3회)
-        for _ in range(3):
-            detail = self.fetch_qt_detail(candidate_id)
-            detail_date_str = str(detail.get("date", "")).strip()
-            dm = re.search(r"(\d{4})\.(\d{2})\.(\d{2})", detail_date_str)
-            if not dm:
-                break
-            actual_date = datetime(int(dm.group(1)), int(dm.group(2)), int(dm.group(3))).date()
-            if actual_date == target_date:
-                return candidate_id
-            diff = (target_date - actual_date).days
-            candidate_id += diff
-
+        if parse_dot_date(self.fetch_qt_detail(candidate_id).get("date")) != target_date:
+            raise RuntimeError(f"{target_date}의 QT id를 찾지 못했습니다.")
         return candidate_id
 
     def fetch_qt_detail(self, qt_id: int | str) -> dict:
@@ -459,6 +454,11 @@ def parse_args() -> argparse.Namespace:
         help="기간 크롤링 종료일 (YYYY-MM-DD)",
     )
     parser.add_argument(
+        "--days-ahead",
+        type=int,
+        help="오늘부터 N일 뒤까지 가져옵니다. 이미 있는 파일은 건너뜁니다.",
+    )
+    parser.add_argument(
         "--id",
         type=int,
         dest="qt_id",
@@ -515,37 +515,54 @@ def main() -> int:
     out_dir = Path(args.output_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    target_qt_ids: list[int] = []
+    # (날짜, QT id) 목록. 날짜를 모르면 None, id를 아직 찾지 않았으면 None
+    targets: list[tuple] = []
 
     if args.qt_id:
-        target_qt_ids.append(args.qt_id)
+        targets.append((None, args.qt_id))
+    elif args.days_ahead is not None:
+        today = datetime.now().date()
+        targets = [(today + timedelta(days=i), None) for i in range(args.days_ahead + 1)]
     elif args.start_date and args.end_date:
         start_d = datetime.strptime(args.start_date, "%Y-%m-%d").date()
         end_d = datetime.strptime(args.end_date, "%Y-%m-%d").date()
         if end_d < start_d:
             print("[ERROR] --end-date가 --start-date보다 앞설 수 없습니다.", file=sys.stderr)
             return 1
-        first_id = client.resolve_qt_id_for_date(start_d)
-        days_count = (end_d - start_d).days + 1
-        target_qt_ids = [first_id + i for i in range(days_count)]
+        targets = [(start_d + timedelta(days=i), None) for i in range((end_d - start_d).days + 1)]
     elif args.date:
-        target_d = datetime.strptime(args.date, "%Y-%m-%d").date()
-        target_qt_ids.append(client.resolve_qt_id_for_date(target_d))
+        targets.append((datetime.strptime(args.date, "%Y-%m-%d").date(), None))
     else:
         today_meta = client.fetch_today_meta()
-        target_qt_ids.append(int(today_meta["id"]))
+        targets.append((None, int(today_meta["id"])))
 
-    saved_files: list[Path] = []
-    for qid in target_qt_ids:
-        detail = client.fetch_qt_detail(qid)
-        iso_date, md_content = format_qt_markdown(detail, include_versions=include_versions)
-        file_path = out_dir / f"{iso_date}.md"
-        if file_path.exists() and not args.overwrite:
-            print(f"[SKIP] 이미 파일이 존재합니다: {file_path} (덮어쓰려면 --overwrite 사용)")
+    failed = 0
+    for target_d, qid in targets:
+        if target_d and not args.overwrite and (out_dir / f"{target_d}.md").exists():
+            print(f"[SKIP] 이미 파일이 존재합니다: {target_d}.md (덮어쓰려면 --overwrite 사용)")
             continue
-        file_path.write_text(md_content, encoding="utf-8")
-        saved_files.append(file_path)
-        print(f"[OK] 저장 완료: {file_path} ({detail.get('subTitle', '')})")
+        try:
+            if qid is None:
+                qid = client.resolve_qt_id_for_date(target_d)
+            detail = client.fetch_qt_detail(qid)
+            if target_d and parse_dot_date(detail.get("date")) != target_d:
+                raise RuntimeError(f"받은 본문의 날짜가 다릅니다: {detail.get('date')}")
+            iso_date, md_content = format_qt_markdown(detail, include_versions=include_versions)
+            # 본문이 아직 비어 있으면 저장하지 않고 다음 실행에서 다시 받습니다.
+            if not re.search(r"^\*\*\d", md_content, flags=re.MULTILINE):
+                raise RuntimeError("성경 본문이 비어 있습니다.")
+            file_path = out_dir / f"{iso_date}.md"
+            if file_path.exists() and not args.overwrite:
+                print(f"[SKIP] 이미 파일이 존재합니다: {file_path} (덮어쓰려면 --overwrite 사용)")
+                continue
+            file_path.write_text(md_content, encoding="utf-8")
+            print(f"[OK] 저장 완료: {file_path} ({detail.get('subTitle', '')})")
+        except Exception as exc:
+            failed += 1
+            print(f"[ERROR] {target_d or qid}: {exc}", file=sys.stderr)
+
+    if failed:
+        return 1
 
     return 0
 
