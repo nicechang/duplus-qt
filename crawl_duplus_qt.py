@@ -282,6 +282,36 @@ class DuplusClient:
         return res
 
 
+SINGLE_CHAPTER_BOOKS = {"오바댜", "빌레몬서", "요한이서", "요한삼서", "유다서"}
+
+
+def bible_chapter_links(scripture: str) -> list[str]:
+    """"미가 4:6-5:1" 같은 본문 표기를 옵시디언 성경 장 노트 링크로 바꿉니다."""
+    m = re.match(r"^(.+?)\s+(\d.*)$", scripture.strip())
+    if not m:
+        return []
+    book, ref = m.groups()
+    chapters: list[int] = []
+    current = None
+    for part in re.split(r"\s*[-~–]\s*", re.sub(r"[장편절]", "", ref)):
+        number = re.match(r"\d+", part)
+        if not number:
+            continue
+        if ":" in part:
+            current = int(number.group())
+        elif current is None:
+            current = int(number.group())
+        else:
+            continue  # 같은 장 안의 끝 절 번호
+        chapters.append(current)
+    if not chapters:
+        return []
+    if book in SINGLE_CHAPTER_BOOKS:
+        chapters = [1]
+    unit = "편" if book == "시편" else "장"
+    return [f"[[{book} {c}{unit}]]" for c in range(chapters[0], chapters[-1] + 1)]
+
+
 def format_qt_markdown(
     detail: dict,
     include_versions: list[int] | None = None,
@@ -338,6 +368,10 @@ def format_qt_markdown(
         lines.append(f'day: "{day_str}"')
     lines.append(f'title: "{qt_title.replace(chr(34), chr(39))}"')
     lines.append(f'scripture: "{sub_title.replace(chr(34), chr(39))}"')
+    links = bible_chapter_links(sub_title)
+    if links:
+        lines.append("성경:")
+        lines.extend(f'  - "{link}"' for link in links)
     lines.append(f'source: "두플러스 {brand_name}"')
     lines.append(f'qt_id: "{qt_id}"')
     lines.append("tags:")
